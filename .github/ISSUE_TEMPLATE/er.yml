@@ -5,9 +5,9 @@ body:
   - type: input
     id: ticket-id
     attributes:
-      label: Partner Ticket # / ER Code
+      label: "Partner Ticket # / ER Code"
       description: External ticket ID from the partner email or spec PDF
-      placeholder: "e.g., T20260918.0011 / UAI002"
+      placeholder: "e.g., T20260101.0001 / ER001"
     validations:
       required: false
 

@@ -1,0 +1,41 @@
+name: Task
+description: Prod install, backup, investigation, estimate, or minor update
+type: Task
+body:
+  - type: input
+    id: ticket-id
+    attributes:
+      label: "Partner Ticket # / Related ER"
+      placeholder: "e.g., Related ER # or ticket ID"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: task-type
+    attributes:
+      label: Task Type
+      options:
+        - Prod Installation / Deployment
+        - Discovery / Investigation / Estimate
+        - Backup / Export Objects
+        - Report / Minor Config Update
+        - Documentation / CARR Prep
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Task Details & Checklist
+      placeholder: "- [ ] Step 1\n- [ ] Step 2"
+    validations:
+      required: true
+
+  - type: input
+    id: warnings
+    attributes:
+      label: Environment / Deployment Warnings
+      placeholder: "e.g., Must be done outside business hours"
+    validations:
+      required: false

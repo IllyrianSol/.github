@@ -1,0 +1,37 @@
+name: Bug / Hotfix
+description: Broken customization, error message, or unexpected CSI behavior
+type: Bug
+body:
+  - type: input
+    id: ticket-id
+    attributes:
+      label: "Partner Ticket # / Related ER"
+      description: External ticket ID or related ER code
+      placeholder: "e.g., T20260101.0001 or ER001"
+    validations:
+      required: false
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Description & Error Messages
+      description: Paste error messages, screenshots, or the forwarded report
+      placeholder: "What is happening vs. what should happen?"
+    validations:
+      required: true
+
+  - type: textarea
+    id: objects
+    attributes:
+      label: Affected CSI Objects & Repro Steps
+      placeholder: "- Affected Objects (Forms, IDOs, SQL, Reports):\n- Steps to Reproduce:"
+    validations:
+      required: false
+
+  - type: input
+    id: warnings
+    attributes:
+      label: Environment / Deployment Warnings
+      placeholder: "e.g., Change made directly in PRD, install outside business hours only"
+    validations:
+      required: false
