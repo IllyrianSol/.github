@@ -1,0 +1,72 @@
+name: Release delivery files
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to package (draft or published)
+        required: true
+        type: string
+      base_ref:
+        description: Baseline commit SHA or tag (required for first package)
+        required: false
+        type: string
+      dry_run:
+        description: Preview only; do not attach files or update release notes
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-delivery-${{ github.event.release.tag_name || inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Read release source and history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.release_tag }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: release-source
+
+      # One shared implementation; all callers receive approved central updates.
+      - name: Read shared release automation
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ github.repository_owner }}/.github
+          ref: main
+          persist-credentials: false
+          path: release-automation
+          sparse-checkout: .github/scripts
+
+      # Package Deploy/**, Proof/**, and tracked bin/Debug DLL/PDB pairs.
+      # First release notes: <!-- release-base: FULL_COMMIT_SHA_OR_TAG -->
+      # This workflow never builds, commits, creates tags, or publishes releases.
+      - name: Package deployment files and proof
+        id: package_files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          RELEASE_BASE: ${{ inputs.base_ref || '' }}
+          RELEASE_BRANCH: ${{ github.event.repository.default_branch }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        run: python "$GITHUB_WORKSPACE/release-automation/.github/scripts/package_release.py" --repo "$GITHUB_WORKSPACE/release-source"
+
+      - name: Save manual preview for review
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-preview-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.package_files.outputs.output_directory }}/*
+          if-no-files-found: error
+          retention-days: 7

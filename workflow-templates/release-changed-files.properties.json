@@ -1,0 +1,6 @@
+{
+  "name": "Release delivery files",
+  "description": "Attach release.txt and dist.zip containing changed deployment files and proof when a release is published.",
+  "iconName": "octicon package",
+  "categories": ["Deployment"]
+}
