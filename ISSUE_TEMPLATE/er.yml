@@ -1,0 +1,55 @@
+name: Enhancement Request (ER)
+description: New CSI customization, form/IDO build, report, or integration
+type: Feature
+body:
+  - type: input
+    id: ticket-id
+    attributes:
+      label: Partner Ticket # / ER Code
+      description: External ticket ID from the partner email or spec PDF
+      placeholder: "e.g., T20260918.0011 / UAI002"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: change-type
+    attributes:
+      label: Type of Change Request
+      options:
+        - Form Customization / FormScript
+        - IDO / IEC (C#)
+        - SQL / Stored Proc / Trigger / UET
+        - Simple Report Modification
+        - Complex Report (SSRS / IDM)
+        - Factory Track / Site Contract / ION
+        - Multi-Component Customization
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: business-issue
+    attributes:
+      label: Business Issue & Scope
+      description: Paste the spec scope or forwarded email, and drag-and-drop the spec PDF or paste the Google Doc link here.
+      placeholder: "Business issue, requirements, and spec links..."
+    validations:
+      required: true
+
+  - type: input
+    id: warnings
+    attributes:
+      label: Environment / Deployment Warnings
+      description: Critical constraints that must stay visible (replaces one-off warning labels)
+      placeholder: "e.g., Do not dev in TST, install outside business hours, do not send emails"
+    validations:
+      required: false
+
+  - type: textarea
+    id: objects
+    attributes:
+      label: CSI Objects Touched (Fill in during discovery)
+      description: Track modified forms, IDOs, IECs, SQL objects, UETs, and reports for CARR prep and future reference.
+      placeholder: "- Forms:\n- IDOs / IECs:\n- SQL / UETs:\n- Reports:"
+    validations:
+      required: false
