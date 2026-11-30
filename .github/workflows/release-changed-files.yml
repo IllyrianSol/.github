@@ -1,0 +1,147 @@
+name: Package Changed Files on Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-changed-files-${{ github.event.release.id }}
+  cancel-in-progress: false
+
+jobs:
+  package-changed-files:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout published tag and full history
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Read current release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" > "$RUNNER_TEMP/release-current.json"
+
+      - name: Build changed-files ZIP and release summary
+        id: bundle
+        env:
+          CURRENT_TAG: ${{ github.event.release.tag_name }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tempfile
+          import zipfile
+
+          def git(*args, input=None):
+              return subprocess.check_output(["git", *args], input=input)
+
+          tag = os.environ["CURRENT_TAG"]
+          target = git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}").decode().strip()
+          # Ignore all tags on this commit when looking for the previous release.
+          same_commit_tags = git("tag", "--points-at", target).decode().splitlines()
+          excludes = ["--exclude=" + t.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]") for t in same_commit_tags]
+          previous = subprocess.run(["git", "describe", "--tags", "--abbrev=0", *excludes, target], capture_output=True, text=True)
+          if previous.returncode == 0:
+              base_label = previous.stdout.strip()
+              base = git("rev-parse", "--verify", f"refs/tags/{base_label}^{{commit}}").decode().strip()
+          else:
+              parent = subprocess.run(["git", "rev-parse", "--verify", f"{target}^1"], capture_output=True, text=True)
+              base = parent.stdout.strip() if parent.returncode == 0 else git("hash-object", "-w", "-t", "tree", "--stdin", input=b"").decode().strip()
+              base_label = base if parent.returncode == 0 else "empty tree (initial commit)"
+
+          pathspec = ["--", ".", ":(exclude).github/workflows/release-changed-files.yml"]
+          diff_args = ["--find-renames", "--diff-filter=ACMR", base, target, *pathspec]
+          paths = [os.fsdecode(p) for p in git("diff", "--name-only", "-z", *diff_args).split(b"\0") if p]
+          output = Path(tempfile.mkdtemp(prefix="release-changed-files-", dir=os.environ["RUNNER_TEMP"]))
+          stage = output / "stage"
+          stage.mkdir()
+          entries = dict(entry.split(b"\t", 1)[::-1] for entry in git("ls-tree", "-r", "-z", target).split(b"\0") if entry)
+          for path in paths:
+              relative = Path(path)
+              if relative.is_absolute() or ".." in relative.parts or path == "CHANGED_FILES.txt":
+                  raise RuntimeError(f"Cannot package reserved or unsafe path: {path!r}")
+              mode, kind, oid = entries[os.fsencode(path)].split()
+              if kind != b"blob" or mode not in (b"100644", b"100755"):
+                  raise RuntimeError(f"Unsupported file type (symlink or submodule): {path!r}")
+              destination = stage / relative
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              destination.write_bytes(git("cat-file", "blob", oid.decode()))
+              destination.chmod(int(mode, 8))
+
+          # JSON quoting keeps unusual filenames unambiguous in the text manifest.
+          manifest = "".join((p if not any(c in p for c in '\n\r\t"') else json.dumps(p, ensure_ascii=False)) + "\n" for p in paths)
+          (stage / "CHANGED_FILES.txt").write_text(manifest, encoding="utf-8")
+          safe_tag = re.sub(r"[^A-Za-z0-9._-]", "_", tag)
+          zip_path = output / f"{os.environ['REPO_NAME']}-{safe_tag}-changed-files.zip"
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+              for path in [*paths, "CHANGED_FILES.txt"]:
+                  archive.write(stage / path, arcname=path)
+
+          current = json.loads((Path(os.environ["RUNNER_TEMP"]) / "release-current.json").read_text(encoding="utf-8"))
+          notes = current.get("body") or ""
+          start = "<!-- release-changed-files:start -->"
+          end = "<!-- release-changed-files:end -->"
+          # Replace only our previous generated block on reruns.
+          notes = re.sub(r"\n\n" + re.escape(start) + r".*?" + re.escape(end), "", notes, flags=re.S)
+          budget = min(24000, 120000 - len(notes.encode("utf-8")))
+          if budget < 2048:
+              raise RuntimeError("Existing release notes leave insufficient room for the summary; shorten the notes and rerun.")
+
+          def capped(text, byte_limit, line_limit):
+              lines = text.splitlines(keepends=True)
+              limited = "".join(lines[:line_limit])
+              if len(lines) > line_limit or len(limited.encode("utf-8")) > byte_limit:
+                  limited = limited.encode("utf-8")[:max(0, byte_limit - 100)].decode("utf-8", errors="ignore")
+                  return limited + "\n[Truncated; see repository history for the full diff and the ZIP manifest for all packaged files.]\n"
+              return limited
+
+          def fenced(text, language):
+              fence = "`" * max(3, 1 + max((len(m) for m in re.findall(r"`+", text)), default=0))
+              return f"{fence}{language}\n{text}\n{fence}"
+
+          content_budget = budget - 2048
+          file_list = capped(manifest or "No added, modified, copied, or renamed files.\n", content_budget // 4, 200)
+          stat = capped(git("diff", "--stat", *diff_args).decode("utf-8", errors="replace") or "No packaged changes.\n", content_budget // 4, 100)
+          patch = capped(git("diff", "--no-ext-diff", "--no-textconv", *diff_args).decode("utf-8", errors="replace") or "No packaged changes.\n", content_budget // 2, 250)
+          summary = (
+              f"\n\n{start}\n---\n### Changed Files & Diff Summary\n\n"
+              f"Base: `{base_label}`  \nPublished tag: `{tag}`  \nCommit: `{target}`\n\n"
+              f"**Changed files ({len(paths)}):**\n\n{fenced(file_list, 'text')}\n\n"
+              f"**Diff stat:**\n\n{fenced(stat, 'text')}\n\n"
+              f"**Line-level diff (capped):**\n\n{fenced(patch, 'diff')}\n\n"
+              f"Deleted files and this workflow are excluded from the package. Full file list: `CHANGED_FILES.txt` in `{zip_path.name}`.\n{end}"
+          )
+          body = notes + summary
+          if len(body.encode("utf-8")) > 120000:
+              raise RuntimeError("Combined release notes exceed the safe size limit; existing notes have not been changed.")
+          body_path = output / "release-body.md"
+          body_path.write_text(body, encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as result:
+              result.write(f"zip_path={zip_path.as_posix()}\nbody_path={body_path.as_posix()}\n")
+          print(f"Packaged {len(paths)} files: {base_label} -> {tag} ({target})")
+          PY
+
+      - name: Upload ZIP and update release summary
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          prerelease: ${{ github.event.release.prerelease }}
+          files: ${{ steps.bundle.outputs.zip_path }}
+          body_path: ${{ steps.bundle.outputs.body_path }}
+          fail_on_unmatched_files: true
