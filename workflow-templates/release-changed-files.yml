@@ -1,4 +1,4 @@
-name: Release delivery files
+name: Release changed files
 
 on:
   release:
@@ -10,7 +10,7 @@ on:
         required: true
         type: string
       base_ref:
-        description: Baseline commit SHA or tag (required for first package)
+        description: Optional baseline commit SHA or tag override
         required: false
         type: string
       dry_run:
@@ -49,10 +49,10 @@ jobs:
           path: release-automation
           sparse-checkout: .github/scripts
 
-      # Package Deploy/**, Proof/**, and tracked bin/Debug DLL/PDB pairs.
-      # First release notes: <!-- release-base: FULL_COMMIT_SHA_OR_TAG -->
+      # Package changed files, preserving repository paths and DLL/PDB pairs.
+      # Optional baseline: <!-- release-base: FULL_COMMIT_SHA_OR_TAG -->
       # This workflow never builds, commits, creates tags, or publishes releases.
-      - name: Package deployment files and proof
+      - name: Prepare changed files and release summary
         id: package_files
         env:
           GH_TOKEN: ${{ github.token }}
@@ -60,7 +60,29 @@ jobs:
           RELEASE_BASE: ${{ inputs.base_ref || '' }}
           RELEASE_BRANCH: ${{ github.event.repository.default_branch }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
-        run: python "$GITHUB_WORKSPACE/release-automation/.github/scripts/package_release.py" --repo "$GITHUB_WORKSPACE/release-source"
+        run: python "$GITHUB_WORKSPACE/release-automation/.github/scripts/package_release.py" --repo "$GITHUB_WORKSPACE/release-source" --prepare-only
+
+      - name: Upload changed files and update release summary
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name || inputs.release_tag }}
+          draft: ${{ fromJSON(steps.package_files.outputs.draft) }}
+          prerelease: ${{ fromJSON(steps.package_files.outputs.prerelease) }}
+          files: |
+            ${{ steps.package_files.outputs.zip_path }}
+            ${{ steps.package_files.outputs.manifest_path }}
+          body_path: ${{ steps.package_files.outputs.body_path }}
+          fail_on_unmatched_files: true
+          overwrite_files: false
+
+      - name: Verify release assets and notes
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          OUTPUT_DIRECTORY: ${{ steps.package_files.outputs.output_directory }}
+        run: python "$GITHUB_WORKSPACE/release-automation/.github/scripts/package_release.py" --repo "$GITHUB_WORKSPACE/release-source" --verify-output "$OUTPUT_DIRECTORY"
 
       - name: Save manual preview for review
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}

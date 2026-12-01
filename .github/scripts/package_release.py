@@ -1,4 +1,4 @@
-"""Package changed deployment files and proof; never build, commit, tag, or publish."""
+"""Package changed files and release diffs; never build, commit, tag, or publish."""
 
 import argparse
 import hashlib
@@ -68,27 +68,32 @@ def delivery_path(path):
     if any(lower[index:index + 2] == ["bin", "release"]
            for index in range(len(lower) - 1)):
         return False
-    debug_binary = (
-        any(lower[index:index + 2] == ["bin", "debug"]
-            for index in range(len(lower) - 1))
-        and PurePosixPath(path).suffix.lower() in (".dll", ".pdb")
-    )
-    return parts[0] in ("Deploy", "Proof") or debug_binary
+    return True
 
 
 def changes(repo, base, target):
-    fields = git(repo, "diff", "--name-status", "-z", "--no-renames",
+    fields = git(repo, "diff", "--name-status", "-z", "--find-renames",
                  base, target, "--").split(b"\0")
     if fields[-1] == b"":
         fields.pop()
-    if len(fields) % 2:
-        raise RuntimeError("Unexpected Git change list.")
     result = {}
-    for index in range(0, len(fields), 2):
+    index = 0
+    while index < len(fields):
         status = fields[index].decode("ascii")
+        if index + 1 >= len(fields):
+            raise RuntimeError("Unexpected Git change list.")
         path = fields[index + 1].decode("utf-8")
         safe_path(path)
-        result[path] = status
+        index += 2
+        if status.startswith(("R", "C")):
+            if index >= len(fields):
+                raise RuntimeError("Incomplete Git rename or copy.")
+            if status.startswith("R"):
+                result[path] = "D"
+            path = fields[index].decode("utf-8")
+            safe_path(path)
+            index += 1
+        result[path] = status[0]
     return result
 
 
@@ -119,12 +124,12 @@ def package(repo, base, target, tag, body, repository_url, output):
                 if delivery_path(path)}
     if not selected:
         raise RuntimeError(
-            "No changed delivery files. Use Deploy/ for installation files, "
-            "Proof/ for redacted evidence, or tracked bin/Debug DLL/PDB output."
+            "No changed package files after excluding repository automation, "
+            "IDE metadata, intermediate output, and bin/Release."
         )
     entries = tree(repo, target)
     for path, status in list(selected.items()):
-        if status not in ("A", "M", "D", "T"):
+        if status not in ("A", "M", "C", "R", "D", "T"):
             raise RuntimeError("Unsupported delivery change status: " + status)
         suffix = PurePosixPath(path).suffix.lower()
         if suffix not in (".dll", ".pdb"):
@@ -148,6 +153,8 @@ def package(repo, base, target, tag, body, repository_url, output):
         seen.add(path.casefold())
         if status == "D":
             continue
+        if path.casefold() == "changed_files.txt":
+            raise RuntimeError("CHANGED_FILES.txt is reserved for the package manifest.")
         mode, kind, oid = entries[path]
         if mode not in ("100644", "100755") or kind != "blob":
             raise RuntimeError("Delivery files must be regular files: " + path)
@@ -178,40 +185,68 @@ def package(repo, base, target, tag, body, repository_url, output):
     manifest = "\n".join(rows).encode("utf-8")
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    with (output / "release.txt").open("xb") as handle:
+    manifest_name = "CHANGED_FILES.txt"
+    repo_name = repository_url.rstrip("/").rsplit("/", 1)[-1]
+    safe_tag = re.sub(r"[^A-Za-z0-9._-]", "_", tag)
+    archive_name = repo_name + "-" + safe_tag + "-changed-files.zip"
+    with (output / manifest_name).open("xb") as handle:
         handle.write(manifest)
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as handle:
-        for path, data in sorted({"release.txt": manifest, **content}.items()):
+        for path, data in sorted({manifest_name: manifest, **content}.items()):
             info = zipfile.ZipInfo(path, date_time=(1980, 1, 1, 0, 0, 0))
             info.create_system = 3
-            info.external_attr = 0o100644 << 16
+            mode = entries[path][0] if path in entries else "100644"
+            info.external_attr = int(mode, 8) << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             handle.writestr(info, data, compresslevel=9)
-    with (output / "dist.zip").open("xb") as handle:
+    with (output / archive_name).open("xb") as handle:
         handle.write(archive.getvalue())
     hashes = {name: "sha256:" + hashlib.sha256((output / name).read_bytes()).hexdigest()
-              for name in ("release.txt", "dist.zip")}
+              for name in (manifest_name, archive_name)}
     metadata = {
-        "schema": 1, "base": base, "target": target, "assets": hashes,
+        "schema": 2, "base": base, "target": target, "assets": hashes,
         "notes_sha256": hashlib.sha256(manual_notes(body).encode("utf-8")).hexdigest(),
     }
-    summary = [
-        SUMMARY_START, "### Deployment package", "",
-        "Download **release.txt** for the file list and **dist.zip** for installation files.",
-        "The ZIP contains deployment files and proof only; repository paths are preserved.",
-        "", "[Changed-files diff](" + compare + ")", "", "Included files:",
-    ]
-    summary.extend("- " + json.dumps(path, ensure_ascii=False) for path in sorted(content))
-    if removed:
-        summary.extend(["", "**Removed paths — review during deployment:**"])
-        summary.extend("- " + json.dumps(path, ensure_ascii=False) for path in removed)
-    if excluded:
-        summary.extend(["", "Other changed files (excluded from the ZIP):"])
-        summary.extend("- " + json.dumps(path, ensure_ascii=False) for path in excluded)
-    summary.extend(["", "<!-- release-package: " +
-                    json.dumps(metadata, sort_keys=True) + " -->", SUMMARY_END])
-    return metadata, "\n".join(summary)
+    retained_notes = manual_notes(body)
+    budget = min(24000, 120000 - len(retained_notes.encode("utf-8")))
+    if budget < 4096:
+        raise RuntimeError("Existing notes leave insufficient room for a release summary.")
+    listing = "\n".join(selected[path] + "  " + json.dumps(path, ensure_ascii=False)
+                        for path in sorted(selected))
+    # The on-page diff covers the entire change range; the manifest identifies
+    # excluded automation/build metadata and any required DLL/PDB companions.
+    stat = git(repo, "diff", "--stat", "--find-renames", base, target, "--").decode("utf-8", errors="replace")
+    patch = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--find-renames",
+                base, target, "--").decode("utf-8", errors="replace")
+    allowance = (budget - 3000) // 4
+    summary = "\n".join([
+        SUMMARY_START, "### Changed Files & Diff Summary", "",
+        "Download **" + archive_name + "** and **CHANGED_FILES.txt**.",
+        "Repository paths are preserved. Removed paths are listed for review, not copied.",
+        "", "[Full comparison](" + compare + ")", "", "**Changed files:**", "",
+        fenced(capped(listing, allowance, 200), "text"), "", "**Diff stat:**", "",
+        fenced(capped(stat, allowance, 100), "text"), "", "**Line-level diff (capped):**", "",
+        fenced(capped(patch, allowance * 2, 250), "diff"), "",
+        "The manifest includes all package paths, hashes, removals, exclusions, and companion files.",
+        "", "<!-- release-package: " + json.dumps(metadata, sort_keys=True) + " -->", SUMMARY_END,
+    ])
+    if len((retained_notes + "\n\n" + summary).encode("utf-8")) > 120000:
+        raise RuntimeError("Release summary exceeds the safe size limit.")
+    return metadata, summary
+
+
+def capped(text, byte_limit, line_limit):
+    limited = "\n".join(text.splitlines()[:line_limit])
+    if len(text.splitlines()) > line_limit or len(limited.encode("utf-8")) > byte_limit:
+        limited = limited.encode("utf-8")[:max(0, byte_limit - 100)].decode("utf-8", errors="ignore")
+        return limited + "\n[Truncated; use the full comparison and manifest for complete details.]"
+    return limited or "No changes."
+
+
+def fenced(text, language):
+    fence = "`" * max(3, 1 + max((len(match) for match in re.findall(r"`+", text)), default=0))
+    return fence + language + "\n" + text + "\n" + fence
 
 
 def package_metadata(body):
@@ -221,12 +256,17 @@ def package_metadata(body):
     if not matches:
         return None
     value = json.loads(matches[0])
-    if value.get("schema") != 1 or not all(
+    if value.get("schema") not in (1, 2) or not all(
         re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value.get(key, ""))
         for key in ("base", "target")
     ):
         raise RuntimeError("Invalid release package metadata.")
-    if set(value.get("assets", {})) != {"release.txt", "dist.zip"}:
+    names = set(value.get("assets", {}))
+    valid = names == {"release.txt", "dist.zip"} if value["schema"] == 1 else (
+        len(names) == 2 and "CHANGED_FILES.txt" in names
+        and any(re.fullmatch(r"[A-Za-z0-9._-]+-changed-files\.zip", name) for name in names)
+    )
+    if not valid:
         raise RuntimeError("Incomplete release package metadata.")
     return value
 
@@ -274,11 +314,26 @@ def choose_base(repo, release, releases, target, explicit):
             elif not ancestor(repo, candidate, nearest):
                 raise RuntimeError("Release history diverges; specify release-base.")
         return nearest
-    raise RuntimeError(
-        "First package needs an explicit baseline. Add "
-        "<!-- release-base: FULL_COMMIT_SHA_OR_TAG --> to the release notes, "
-        "or supply base_ref when running the workflow manually. No full-repo fallback."
+    return previous_base(repo, target)
+
+
+def previous_base(repo, target):
+    same_commit_tags = git(repo, "tag", "--points-at", target).decode().splitlines()
+    excludes = ["--exclude=" + tag.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
+                for tag in same_commit_tags]
+    previous = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo), "describe", "--tags", "--abbrev=0", *excludes, target],
+        capture_output=True, text=True, check=False,
     )
+    if previous.returncode == 0:
+        return resolve(repo, previous.stdout.strip())
+    parent = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo), "rev-parse", "--verify", target + "^1"],
+        capture_output=True, text=True, check=False,
+    )
+    if parent.returncode == 0:
+        return parent.stdout.strip()
+    raise RuntimeError("No earlier baseline exists. Tag a baseline before making delivery changes; no full-repo fallback.")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -323,7 +378,7 @@ class GitHub:
             page += 1
 
 
-def attach(api, release, output, metadata, summary):
+def check_release(api, release, metadata):
     release_id = str(release["id"])
     fresh = api.request("/releases/" + release_id)
     if hashlib.sha256(manual_notes(fresh.get("body") or "").encode("utf-8")).hexdigest() != metadata["notes_sha256"]:
@@ -340,6 +395,23 @@ def attach(api, release, output, metadata, summary):
                 "Published release is immutable. Package a draft using workflow_dispatch "
                 "before publishing; do not disable immutability."
             )
+    return fresh, assets
+
+
+def release_body(body, summary):
+    notes = manual_notes(body)
+    markers = re.findall(BASE_PATTERN, body or "")
+    if markers:
+        notes += "\n\n<!-- release-base: " + markers[0] + " -->"
+    result = (notes + "\n\n" + summary).strip()
+    if len(result.encode("utf-8")) > 120000:
+        raise RuntimeError("Combined release notes exceed the safe size limit.")
+    return result
+
+
+def attach(api, release, output, metadata, summary):
+    fresh, assets = check_release(api, release, metadata)
+    release_id = str(release["id"])
     upload_url = fresh["upload_url"].split("{", 1)[0]
     for name, digest in metadata["assets"].items():
         if name in assets:
@@ -355,10 +427,7 @@ def attach(api, release, output, metadata, summary):
     notes = manual_notes(fresh.get("body") or "")
     if hashlib.sha256(notes.encode("utf-8")).hexdigest() != metadata["notes_sha256"]:
         raise RuntimeError("Deployment notes changed during upload; review existing assets.")
-    markers = re.findall(BASE_PATTERN, fresh.get("body") or "")
-    if markers:
-        notes += "\n\n<!-- release-base: " + markers[0] + " -->"
-    body = (notes + "\n\n" + summary).strip()
+    body = release_body(fresh.get("body") or "", summary)
     if body != (fresh.get("body") or ""):
         api.request("/releases/" + release_id, method="PATCH", data={"body": body})
 
@@ -366,6 +435,8 @@ def attach(api, release, output, metadata, summary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
+    parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--verify-output")
     args = parser.parse_args()
     repository = os.environ["GITHUB_REPOSITORY"]
     token = os.environ["GH_TOKEN"]
@@ -375,6 +446,18 @@ def main():
     branch = os.environ.get("RELEASE_BRANCH") or "main"
     api = GitHub(repository, token)
     release = api.request("/releases/tags/" + urllib.parse.quote(tag, safe=""))
+    if args.verify_output:
+        output = Path(args.verify_output)
+        metadata = json.loads((output / "package-metadata.json").read_text(encoding="utf-8"))
+        fresh, assets = check_release(api, release, metadata)
+        for name, digest in metadata["assets"].items():
+            if name not in assets or assets[name].get("digest") != digest:
+                raise RuntimeError("Release asset verification failed: " + name)
+        expected = (output / "release-body.md").read_text(encoding="utf-8")
+        if (fresh.get("body") or "") != expected:
+            raise RuntimeError("Release body verification failed; review the notes.")
+        print("Release assets and notes verified.")
+        return
     target = resolve(args.repo, tag)
     head = git(args.repo, "rev-parse", "HEAD").decode().strip()
     main_head = git(args.repo, "rev-parse", "--verify", "--end-of-options",
@@ -391,12 +474,28 @@ def main():
         os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" + repository,
         output,
     )
+    # The workflow uses softprops/action-gh-release for the actual release writes.
+    # Keep direct attachment available for existing standalone callers.
+    fresh = release
+    if args.prepare_only and not dry_run:
+        fresh, _ = check_release(api, release, metadata)
+    body_path = output / "release-body.md"
+    body_path.write_text(release_body(fresh.get("body") or "", summary), encoding="utf-8")
+    (output / "package-metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
             handle.write("output_directory=" + str(output) + "\n")
-    if not dry_run:
+            handle.write("body_path=" + body_path.as_posix() + "\n")
+            handle.write("manifest_path=" + (output / "CHANGED_FILES.txt").as_posix() + "\n")
+            zip_name = next(name for name in metadata["assets"] if name.endswith(".zip"))
+            handle.write("zip_path=" + (output / zip_name).as_posix() + "\n")
+            handle.write("draft=" + str(bool(fresh.get("draft"))).lower() + "\n")
+            handle.write("prerelease=" + str(bool(fresh.get("prerelease"))).lower() + "\n")
+    if not dry_run and not args.prepare_only:
         attach(api, release, output, metadata, summary)
-    result = "Preview only; no release edits." if dry_run else "Release assets verified."
+    result = ("Preview only; no release edits." if dry_run else
+              "Package prepared; release upload follows." if args.prepare_only else
+              "Release assets verified.")
     print(result + "\nOutput: " + str(output))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:

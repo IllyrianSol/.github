@@ -1,9 +1,11 @@
 from contextlib import redirect_stdout
+from functools import partial
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import sys
 import unittest
@@ -25,6 +27,10 @@ def fake_git(changed, files, modes=None):
 
     def read(repo, *args):
         if args[0] == "diff":
+            if "--stat" in args:
+                return b" Source/Extension.cs | 2 +-\n"
+            if "--no-ext-diff" in args:
+                return b"diff --git a/Source/Extension.cs b/Source/Extension.cs\n-old\n+new\n"
             return b"".join(status.encode() + b"\0" + name.encode() + b"\0"
                             for name, status in changed.items())
         if args[0] == "ls-tree":
@@ -39,9 +45,9 @@ def fake_git(changed, files, modes=None):
 
 
 def metadata(base=BASE, target=TARGET):
-    return {"schema": 1, "base": base, "target": target,
-            "assets": {"release.txt": "sha256:" + "a" * 64,
-                       "dist.zip": "sha256:" + "b" * 64}}
+    return {"schema": 2, "base": base, "target": target,
+            "assets": {"CHANGED_FILES.txt": "sha256:" + "a" * 64,
+                       "project-v1-changed-files.zip": "sha256:" + "b" * 64}}
 
 
 def released(identity, meta, date="2026-01-01T00:00:00Z"):
@@ -56,13 +62,13 @@ def released(identity, meta, date="2026-01-01T00:00:00Z"):
 
 class DeliveryTests(unittest.TestCase):
     def test_delivery_filter(self):
-        for path in ("Deploy/Forms/Form.xml", "Proof/after.txt",
+        for path in ("Source/Extension.cs", "Documents/notes.txt",
+                     "Deploy/Forms/Form.xml", "Proof/after.txt",
                      "Source/Extension/bin/Debug/Extension.dll",
                      "Source/Extension/bin/Debug/Extension.pdb"):
             with self.subTest(path=path):
                 self.assertTrue(delivery.delivery_path(path))
-        for path in ("Source/Extension.cs", ".github/workflows/release.yml",
-                     "Documents/notes.txt", "Source/obj/Debug/Extension.dll",
+        for path in (".github/workflows/release.yml", "Source/obj/Debug/Extension.dll",
                      "Source/bin/Release/Extension.dll",
                      "Deploy/bin/Release/Extension.dll", "Deploy/.idea/settings"):
             with self.subTest(path=path):
@@ -79,21 +85,21 @@ class DeliveryTests(unittest.TestCase):
             return delivery.package(".", BASE, TARGET, "v1", "Import the form.",
                                     "https://github.com/example/project", root)
 
-    def test_deployment_and_proof_only_preserve_paths_bytes_and_manifest(self):
+    def test_all_changed_business_files_preserve_paths_bytes_and_manifest(self):
         files = {"Deploy/Forms/Form.xml": b"<Form/>\r\n",
                  "Proof/after.txt": b"MASKED PROOF\r\n",
                  "Source/Extension.cs": b"source",
                  ".github/workflows/release.yml": b"workflow"}
         with tempfile.TemporaryDirectory() as root:
             meta, summary = self.build(root, dict.fromkeys(files, "M"), files)
-            with zipfile.ZipFile(Path(root) / "dist.zip") as archive:
+            with zipfile.ZipFile(Path(root) / "project-v1-changed-files.zip") as archive:
                 self.assertEqual(set(archive.namelist()),
-                                 {"release.txt", "Deploy/Forms/Form.xml", "Proof/after.txt"})
+                                 {"CHANGED_FILES.txt", "Deploy/Forms/Form.xml", "Proof/after.txt", "Source/Extension.cs"})
                 for name in ("Deploy/Forms/Form.xml", "Proof/after.txt"):
                     self.assertEqual(archive.read(name), files[name])
-                self.assertEqual(archive.read("release.txt"),
-                                 (Path(root) / "release.txt").read_bytes())
-            manifest = (Path(root) / "release.txt").read_text()
+                self.assertEqual(archive.read("CHANGED_FILES.txt"),
+                                 (Path(root) / "CHANGED_FILES.txt").read_bytes())
+            manifest = (Path(root) / "CHANGED_FILES.txt").read_text()
             self.assertIn("Import the form.", manifest)
             self.assertIn("Source/Extension.cs", manifest)
             self.assertIn(BASE + "..." + TARGET, summary)
@@ -105,17 +111,17 @@ class DeliveryTests(unittest.TestCase):
             left, _ = self.build(first, {"Deploy/Form.xml": "M"}, files)
             right, _ = self.build(second, {"Deploy/Form.xml": "M"}, files)
             self.assertEqual(left, right)
-            self.assertEqual((Path(first) / "dist.zip").read_bytes(),
-                             (Path(second) / "dist.zip").read_bytes())
+            self.assertEqual((Path(first) / "project-v1-changed-files.zip").read_bytes(),
+                             (Path(second) / "project-v1-changed-files.zip").read_bytes())
 
     def test_debug_companion_is_included_even_when_unchanged(self):
         dll = "Source/bin/Debug/Extension.dll"
         pdb = "Source/bin/Debug/Extension.pdb"
         with tempfile.TemporaryDirectory() as root:
             self.build(root, {dll: "M"}, {dll: b"dll", pdb: b"pdb"})
-            with zipfile.ZipFile(Path(root) / "dist.zip") as archive:
+            with zipfile.ZipFile(Path(root) / "project-v1-changed-files.zip") as archive:
                 self.assertIn(pdb, archive.namelist())
-            self.assertIn("COMPANION  " + pdb, (Path(root) / "release.txt").read_text())
+            self.assertIn("COMPANION  " + pdb, (Path(root) / "CHANGED_FILES.txt").read_text())
 
     def test_missing_debug_companion_stops(self):
         dll = "Source/bin/Debug/Extension.dll"
@@ -123,26 +129,27 @@ class DeliveryTests(unittest.TestCase):
             RuntimeError, "Missing matching DLL/PDB"):
             self.build(root, {dll: "M"}, {dll: b"dll"})
 
-    def test_source_only_does_not_fall_back_to_whole_repository(self):
-        with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(
-            RuntimeError, "No changed delivery"):
+    def test_source_only_is_packaged(self):
+        with tempfile.TemporaryDirectory() as root:
             self.build(root, {"Source/File.cs": "M"}, {"Source/File.cs": b"source"})
+            with zipfile.ZipFile(Path(root) / "project-v1-changed-files.zip") as archive:
+                self.assertEqual(set(archive.namelist()), {"CHANGED_FILES.txt", "Source/File.cs"})
 
     def test_deletion_only_has_manifest_without_old_file(self):
         with tempfile.TemporaryDirectory() as root:
             _, summary = self.build(root, {"Deploy/old.xml": "D"}, {})
-            with zipfile.ZipFile(Path(root) / "dist.zip") as archive:
-                self.assertEqual(archive.namelist(), ["release.txt"])
+            with zipfile.ZipFile(Path(root) / "project-v1-changed-files.zip") as archive:
+                self.assertEqual(archive.namelist(), ["CHANGED_FILES.txt"])
             self.assertIn("Removed paths", summary)
-            self.assertIn("Deploy/old.xml", (Path(root) / "release.txt").read_text())
+            self.assertIn("Deploy/old.xml", (Path(root) / "CHANGED_FILES.txt").read_text())
 
     def test_rename_has_old_path_removal_and_new_file(self):
         with tempfile.TemporaryDirectory() as root:
             self.build(root, {"Deploy/old.xml": "D", "Deploy/new.xml": "A"},
                        {"Deploy/new.xml": b"new"})
-            with zipfile.ZipFile(Path(root) / "dist.zip") as archive:
-                self.assertEqual(set(archive.namelist()), {"release.txt", "Deploy/new.xml"})
-            self.assertIn("Deploy/old.xml", (Path(root) / "release.txt").read_text())
+            with zipfile.ZipFile(Path(root) / "project-v1-changed-files.zip") as archive:
+                self.assertEqual(set(archive.namelist()), {"CHANGED_FILES.txt", "Deploy/new.xml"})
+            self.assertIn("Deploy/old.xml", (Path(root) / "CHANGED_FILES.txt").read_text())
 
     def test_unmatched_binary_deletion_stops(self):
         with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(
@@ -170,10 +177,10 @@ class DeliveryTests(unittest.TestCase):
 
     def test_package_does_not_overwrite_existing_output(self):
         with tempfile.TemporaryDirectory() as root:
-            (Path(root) / "release.txt").write_text("keep")
+            (Path(root) / "CHANGED_FILES.txt").write_text("keep")
             with self.assertRaises(FileExistsError):
                 self.build(root, {"Deploy/Form.xml": "M"}, {"Deploy/Form.xml": b"new"})
-            self.assertEqual((Path(root) / "release.txt").read_text(), "keep")
+            self.assertEqual((Path(root) / "CHANGED_FILES.txt").read_text(), "keep")
 
 
 class BaselineTests(unittest.TestCase):
@@ -181,9 +188,10 @@ class BaselineTests(unittest.TestCase):
         return {"id": 9, "body": body, "published_at": "2026-03-01T00:00:00Z",
                 "created_at": "2026-03-01T00:00:00Z"}
 
-    def test_first_release_requires_baseline(self):
-        with self.assertRaisesRegex(RuntimeError, "explicit baseline"):
-            delivery.choose_base(".", self.current(), [], TARGET, "")
+    def test_no_delivered_baseline_uses_tag_or_parent(self):
+        with patch.object(delivery, "previous_base", return_value=BASE) as fallback:
+            self.assertEqual(delivery.choose_base(".", self.current(), [], TARGET, ""), BASE)
+            fallback.assert_called_once_with(".", TARGET)
 
     def test_explicit_marker(self):
         with patch.object(delivery, "resolve", return_value=BASE) as resolve:
@@ -216,8 +224,9 @@ class BaselineTests(unittest.TestCase):
         failed["assets"][0]["digest"] = "sha256:wrong"
         prerelease = released(2, metadata(OLDER, BASE))
         prerelease["prerelease"] = True
-        with self.assertRaisesRegex(RuntimeError, "explicit baseline"):
-            delivery.choose_base(".", self.current(), [failed, prerelease], TARGET, "")
+        with patch.object(delivery, "previous_base", return_value=OLDER) as fallback:
+            self.assertEqual(delivery.choose_base(".", self.current(), [failed, prerelease], TARGET, ""), OLDER)
+            fallback.assert_called_once_with(".", TARGET)
 
     def test_nearest_ancestor_wins_over_publication_order(self):
         candidates = [released(1, metadata(BASE, OLDER), "2026-02-01T00:00:00Z"),
@@ -286,7 +295,7 @@ class AssetTests(unittest.TestCase):
     def test_partial_upload_rerun_finishes_without_deleting_assets(self):
         with tempfile.TemporaryDirectory() as root:
             meta, summary = self.setup_package(root)
-            assets = [{"name": "release.txt", "digest": meta["assets"]["release.txt"],
+            assets = [{"name": "CHANGED_FILES.txt", "digest": meta["assets"]["CHANGED_FILES.txt"],
                        "state": "uploaded"}]
             api = FakeAPI("Import form.", assets)
             delivery.attach(api, api.release, root, meta, summary)
@@ -295,7 +304,7 @@ class AssetTests(unittest.TestCase):
     def test_conflicting_asset_stops_before_any_write(self):
         with tempfile.TemporaryDirectory() as root:
             meta, summary = self.setup_package(root)
-            api = FakeAPI("Import form.", [{"name": "dist.zip",
+            api = FakeAPI("Import form.", [{"name": "project-v1-changed-files.zip",
                                           "digest": "sha256:wrong", "state": "uploaded"}])
             with self.assertRaisesRegex(RuntimeError, "refusing overwrite"):
                 delivery.attach(api, api.release, root, meta, summary)
@@ -323,7 +332,7 @@ class AssetTests(unittest.TestCase):
 
 
 class EntryPointTests(unittest.TestCase):
-    def run_main(self, root, dry_run):
+    def run_main(self, root, dry_run, prepare_only=False):
         api = FakeAPI("Import form.\n\n<!-- release-base: " + BASE + " -->")
         api.release["published_at"] = "2026-01-01T00:00:00Z"
         read_files = fake_git({"Deploy/Form.xml": "M"}, {"Deploy/Form.xml": b"form"})
@@ -341,7 +350,8 @@ class EntryPointTests(unittest.TestCase):
             "GITHUB_STEP_SUMMARY": str(Path(root) / "summary.md"),
         }
         with patch.dict(os.environ, environment, clear=True), \
-                patch.object(sys, "argv", ["package_release.py", "--repo", "."]), \
+                patch.object(sys, "argv", ["package_release.py", "--repo", "."] +
+                             (["--prepare-only"] if prepare_only else [])), \
                 patch.object(delivery, "GitHub", return_value=api), \
                 patch.object(delivery, "git", side_effect=git), \
                 patch.object(delivery, "resolve",
@@ -355,9 +365,9 @@ class EntryPointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             api = self.run_main(root, True)
             self.assertEqual(api.writes, [])
-            output = (Path(root) / "outputs.txt").read_text().strip().split("=", 1)[1]
-            self.assertTrue((Path(output) / "dist.zip").is_file())
-            self.assertTrue((Path(output) / "release.txt").is_file())
+            output = (Path(root) / "outputs.txt").read_text().splitlines()[0].split("=", 1)[1]
+            self.assertTrue((Path(output) / "project-v1-changed-files.zip").is_file())
+            self.assertTrue((Path(output) / "CHANGED_FILES.txt").is_file())
             self.assertIn("Preview only", (Path(root) / "summary.md").read_text())
 
     def test_published_release_entry_point_attaches_assets_and_notes(self):
@@ -365,6 +375,139 @@ class EntryPointTests(unittest.TestCase):
             api = self.run_main(root, False)
             self.assertEqual([row[0] for row in api.writes], ["POST", "POST", "PATCH"])
             self.assertIn("Release assets verified", (Path(root) / "summary.md").read_text())
+
+    def test_prepare_only_has_no_release_writes_and_provides_action_outputs(self):
+        with tempfile.TemporaryDirectory() as root:
+            api = self.run_main(root, False, True)
+            self.assertEqual(api.writes, [])
+            values = dict(line.split("=", 1) for line in
+                          (Path(root) / "outputs.txt").read_text().splitlines())
+            self.assertTrue(Path(values["zip_path"]).is_file())
+            self.assertTrue(Path(values["manifest_path"]).is_file())
+            self.assertEqual(values["draft"], "false")
+            body = Path(values["body_path"]).read_text()
+            self.assertTrue(body.startswith("Import form."))
+            self.assertIn("**Diff stat:**", body)
+            self.assertIn("+new", body)
+            api.release["body"] = body
+            meta = json.loads((Path(values["output_directory"]) / "package-metadata.json").read_text())
+            api.assets = [{"name": name, "digest": digest, "state": "uploaded"}
+                          for name, digest in meta["assets"].items()]
+            environment = {"GITHUB_REPOSITORY": "example/project", "GH_TOKEN": "",
+                           "RELEASE_TAG": "v1"}
+            with patch.dict(os.environ, environment, clear=True), \
+                    patch.object(sys, "argv", ["package_release.py", "--repo", ".",
+                                               "--verify-output", values["output_directory"]]), \
+                    patch.object(delivery, "GitHub", return_value=api), redirect_stdout(io.StringIO()):
+                delivery.main()
+                api.assets.pop()
+                with self.assertRaisesRegex(RuntimeError, "asset verification"):
+                    delivery.main()
+            self.assertEqual(api.writes, [])
+
+
+class RealGitTests(unittest.TestCase):
+    def setUp(self):
+        # Windows can lose empty OS environment entries after patch.dict restores
+        # os.environ. Pass the Python mapping explicitly to fixture subprocesses.
+        environment = patch.object(subprocess, "run",
+                                   wraps=partial(subprocess.run, env=dict(os.environ)))
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.run_git("init", "-b", "main")
+        self.run_git("config", "user.name", "Workflow Test")
+        self.run_git("config", "user.email", "workflow-test@example.invalid")
+        self.run_git("config", "core.autocrlf", "false")
+
+    def run_git(self, *args):
+        result = subprocess.run(
+            ["git", "-c", "core.hooksPath=" + str(self.root / "no-hooks"),
+             "-C", str(self.repo), *args], capture_output=True, text=True, check=False,
+        )
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+        return result.stdout.strip()
+
+    def write(self, name, data):
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def commit(self, name):
+        self.run_git("add", ".")
+        self.run_git("commit", "-m", name)
+        return self.run_git("rev-parse", "HEAD")
+
+    def test_previous_reachable_tag_and_real_archive(self):
+        self.write("Source/File.cs", b"old\n")
+        self.write("Documents/old name.txt", b"rename content\n")
+        self.write("remove.txt", b"removed\n")
+        self.write("unchanged.txt", b"unchanged\n")
+        base = self.commit("baseline")
+        self.run_git("tag", "-a", "v1", "-m", "baseline")
+        self.write("Source/File.cs", b"new\n")
+        self.run_git("mv", "Documents/old name.txt", "Documents/new name.txt")
+        self.run_git("rm", "remove.txt")
+        self.write("Reports/data.bin", bytes(range(256)))
+        self.write(".github/workflows/release-changed-files.yml", b"metadata")
+        target = self.commit("change files")
+        self.run_git("tag", "release/v2")
+        self.run_git("tag", "same-commit-alias")
+        self.assertEqual(delivery.previous_base(self.repo, target), base)
+        self.write("Source/File.cs", b"uncommitted wrong bytes")
+        output = self.root / "out"
+        meta, summary = delivery.package(self.repo, base, target, "release/v2", "Keep notes.",
+                                         "https://github.com/example/project", output)
+        with zipfile.ZipFile(output / "project-release_v2-changed-files.zip") as archive:
+            self.assertEqual(set(archive.namelist()), {"CHANGED_FILES.txt", "Source/File.cs",
+                             "Documents/new name.txt", "Reports/data.bin"})
+            self.assertEqual(archive.read("Source/File.cs"), b"new\n")
+            self.assertEqual(archive.read("Reports/data.bin"), bytes(range(256)))
+        manifest = (output / "CHANGED_FILES.txt").read_text()
+        self.assertIn("R  Documents/new name.txt", manifest)
+        self.assertIn("Documents/old name.txt", manifest)
+        self.assertIn("-old", summary)
+        self.assertIn("+new", summary)
+        self.assertEqual(delivery.package_metadata(summary), meta)
+        self.assertEqual(delivery.manual_notes(delivery.release_body("Keep notes.", summary)), "Keep notes.")
+
+    def test_no_tag_uses_parent_and_root_stops(self):
+        self.write("first.txt", b"first")
+        base = self.commit("first")
+        with self.assertRaisesRegex(RuntimeError, "No earlier baseline"):
+            delivery.previous_base(self.repo, base)
+        self.write("second.txt", b"second")
+        target = self.commit("second")
+        self.run_git("tag", "v1")
+        self.assertEqual(delivery.previous_base(self.repo, target), base)
+
+    def test_large_diff_is_capped_and_notes_survive_rerun(self):
+        self.write("long.txt", b"before\n")
+        base = self.commit("base")
+        self.write("long.txt", (("wide line " + "\u03a9" * 300 + "\n") * 700).encode())
+        target = self.commit("large change")
+        notes = "N" * 114000
+        left, summary = delivery.package(self.repo, base, target, "v1", notes,
+                                          "https://github.com/example/project", self.root / "one")
+        body = delivery.release_body(notes, summary)
+        self.assertTrue(body.startswith(notes))
+        self.assertIn("[Truncated;", body)
+        self.assertLessEqual(len(body.encode()), 120000)
+        right, repeated = delivery.package(self.repo, base, target, "v1", body,
+                                            "https://github.com/example/project", self.root / "two")
+        self.assertEqual(left, right)
+        self.assertEqual(summary, repeated)
+        self.assertEqual(body.count(delivery.SUMMARY_START), 1)
+
+    def test_legacy_package_metadata_remains_readable(self):
+        old = {"schema": 1, "base": BASE, "target": TARGET,
+               "assets": {"release.txt": "sha256:" + "a" * 64, "dist.zip": "sha256:" + "b" * 64}}
+        self.assertEqual(delivery.package_metadata("<!-- release-package: " + json.dumps(old) + " -->"), old)
 
 
 if __name__ == "__main__":
