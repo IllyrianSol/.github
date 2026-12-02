@@ -474,7 +474,7 @@ def main():
         for name, digest in metadata["assets"].items():
             if name not in assets or assets[name].get("digest") != digest:
                 raise RuntimeError("Release asset verification failed: " + name)
-        expected = (output / "release-body.md").read_text(encoding="utf-8")
+        expected = (output / "release-body.md").read_bytes().decode("utf-8")
         if (fresh.get("body") or "") != expected:
             raise RuntimeError("Release body verification failed; review the notes.")
         print("Release assets and notes verified.")
@@ -503,7 +503,7 @@ def main():
     if args.prepare_only and not dry_run:
         fresh, _ = check_release(api, release, metadata)
     body_path = output / "release-body.md"
-    body_path.write_text(release_body(fresh.get("body") or "", summary), encoding="utf-8")
+    body_path.write_text(release_body(fresh.get("body") or "", summary), encoding="utf-8", newline="")
     (output / "package-metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:

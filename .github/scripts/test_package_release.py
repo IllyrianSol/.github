@@ -438,6 +438,29 @@ class EntryPointTests(unittest.TestCase):
         package.assert_not_called()
         self.assertEqual(api.writes, [])
 
+    def test_verify_preserves_mixed_line_endings_in_uploaded_notes(self):
+        with tempfile.TemporaryDirectory() as root:
+            meta, summary = AssetTests().setup_package(root)
+            body = delivery.release_body("Import form.", summary)
+            body = body.replace("Import form.\n\n", "Import form.\r\n\r\n", 1)
+            (Path(root) / "release-body.md").write_bytes(body.encode("utf-8"))
+            (Path(root) / "package-metadata.json").write_text(json.dumps(meta))
+            api = FakeAPI(body)
+            api.release["draft"] = True
+            api.assets = [{"name": name, "digest": digest, "state": "uploaded"}
+                          for name, digest in meta["assets"].items()]
+            environment = {"GITHUB_REPOSITORY": "example/project", "GH_TOKEN": "",
+                           "RELEASE_TAG": "v1"}
+            with patch.dict(os.environ, environment, clear=True), \
+                    patch.object(sys, "argv", ["package_release.py", "--repo", ".",
+                                               "--verify-output", root]), \
+                    patch.object(delivery, "GitHub", return_value=api), redirect_stdout(io.StringIO()):
+                delivery.main()
+                api.release["body"] = body.replace("**Diff stat:**", "**Changed diff stat:**")
+                with self.assertRaisesRegex(RuntimeError, "body verification failed"):
+                    delivery.main()
+            self.assertEqual(api.writes, [])
+
     def test_duplicate_release_tag_stops_before_packaging_or_writes(self):
         api = FakeAPI("Keep notes.")
         api.releases.append(dict(api.release, id=10, draft=True))
