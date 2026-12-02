@@ -296,6 +296,8 @@ class FakeAPI:
             return {"state": "uploaded",
                     "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
         self.release["body"] = data["body"]
+        if self.release["draft"]:
+            self.release["tag_name"] = data.get("tag_name", "untagged-temporary")
         return dict(self.release)
 
 
@@ -315,6 +317,30 @@ class AssetTests(unittest.TestCase):
             self.assertEqual(api.release["body"].count(delivery.SUMMARY_START), 1)
             self.assertTrue(api.release["body"].startswith("Import form."))
             self.assertIn("release-base: " + BASE, api.release["body"])
+
+    def test_draft_notes_update_preserves_selected_tag(self):
+        with tempfile.TemporaryDirectory() as root:
+            meta, summary = self.setup_package(root)
+            api = FakeAPI("Import form.")
+            api.release["draft"] = True
+            api.release["prerelease"] = True
+            delivery.attach(api, dict(api.release), root, meta, summary)
+            self.assertEqual(api.release["tag_name"], "v1")
+            self.assertTrue(api.release["draft"])
+            self.assertTrue(api.release["prerelease"])
+            self.assertIn(delivery.SUMMARY_START, api.release["body"])
+
+    def test_tag_changed_during_packaging_stops_before_notes_update(self):
+        with tempfile.TemporaryDirectory() as root:
+            meta, summary = self.setup_package(root)
+            api = FakeAPI("Import form.")
+            original = dict(api.release)
+            api.release["tag_name"] = "different-tag"
+            api.assets = [{"name": name, "digest": digest, "state": "uploaded"}
+                          for name, digest in meta["assets"].items()]
+            with self.assertRaisesRegex(RuntimeError, "Release tag changed"):
+                delivery.attach(api, original, root, meta, summary)
+            self.assertEqual(api.writes, [])
 
     def test_rerun_reuses_matching_assets_and_summary(self):
         with tempfile.TemporaryDirectory() as root:

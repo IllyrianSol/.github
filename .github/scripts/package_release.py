@@ -394,6 +394,8 @@ class GitHub:
 def check_release(api, release, metadata):
     release_id = str(release["id"])
     fresh = api.request("/releases/" + release_id)
+    if fresh.get("tag_name") != release.get("tag_name"):
+        raise RuntimeError("Release tag changed during packaging; review the draft before retrying.")
     if hashlib.sha256(manual_notes(fresh.get("body") or "").encode("utf-8")).hexdigest() != metadata["notes_sha256"]:
         raise RuntimeError("Deployment notes changed during packaging; rerun for review.")
     assets = {item["name"]: item
@@ -437,12 +439,17 @@ def attach(api, release, output, metadata, summary):
         if uploaded.get("digest") != digest or uploaded.get("state") != "uploaded":
             raise RuntimeError("Uploaded asset verification failed: " + name)
     fresh = api.request("/releases/" + release_id)
+    if fresh.get("tag_name") != release.get("tag_name"):
+        raise RuntimeError("Release tag changed during upload; review the draft before retrying.")
     notes = manual_notes(fresh.get("body") or "")
     if hashlib.sha256(notes.encode("utf-8")).hexdigest() != metadata["notes_sha256"]:
         raise RuntimeError("Deployment notes changed during upload; review existing assets.")
     body = release_body(fresh.get("body") or "", summary)
     if body != (fresh.get("body") or ""):
-        api.request("/releases/" + release_id, method="PATCH", data={"body": body})
+        updated = api.request("/releases/" + release_id, method="PATCH",
+                              data={"tag_name": fresh["tag_name"], "body": body})
+        if updated.get("tag_name") != fresh["tag_name"]:
+            raise RuntimeError("Release tag changed after notes update; review the draft before retrying.")
 
 
 def main():
