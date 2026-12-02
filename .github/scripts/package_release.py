@@ -1,4 +1,4 @@
-"""Package changed files and release diffs; never build, commit, tag, or publish."""
+"""Package changed CSI delivery files and diffs; never build, commit, tag, or publish."""
 
 import argparse
 import hashlib
@@ -63,7 +63,16 @@ def safe_path(path):
 def delivery_path(path):
     parts = safe_path(path)
     lower = [part.lower() for part in parts]
-    if any(part in (".git", ".github", ".idea", "obj") for part in lower):
+    if lower[0] not in ("deploy", "extensionclasssource"):
+        return False
+    excluded = {".git", ".github", ".codex", ".agents", ".idea", ".vs",
+                "obj", "packages", "__pycache__", "documents", "documentation",
+                "reference", "formhistory", "copy", "copies", "backup", "backups",
+                "orig", "original", "originals", "temp", "tmp"}
+    if any(part in excluded or part.startswith(".") for part in lower):
+        return False
+    if PurePosixPath(path).suffix.lower() in (
+            ".md", ".txt", ".pdf", ".log", ".user", ".suo", ".cache"):
         return False
     if any(lower[index:index + 2] == ["bin", "release"]
            for index in range(len(lower) - 1)):
@@ -124,8 +133,8 @@ def package(repo, base, target, tag, body, repository_url, output):
                 if delivery_path(path)}
     if not selected:
         raise RuntimeError(
-            "No changed package files after excluding repository automation, "
-            "IDE metadata, intermediate output, and bin/Release."
+            "No changed CSI delivery files under Deploy or ExtensionClassSource "
+            "after excluding documentation, references, backups, and build metadata."
         )
     entries = tree(repo, target)
     for path, status in list(selected.items()):
@@ -186,17 +195,15 @@ def package(repo, base, target, tag, body, repository_url, output):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     manifest_name = "CHANGED_FILES.txt"
-    repo_name = repository_url.rstrip("/").rsplit("/", 1)[-1]
-    safe_tag = re.sub(r"[^A-Za-z0-9._-]", "_", tag)
-    archive_name = repo_name + "-" + safe_tag + "-changed-files.zip"
+    archive_name = "dist.zip"
     with (output / manifest_name).open("xb") as handle:
         handle.write(manifest)
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as handle:
-        for path, data in sorted({manifest_name: manifest, **content}.items()):
+        for path, data in sorted(content.items()):
             info = zipfile.ZipInfo(path, date_time=(1980, 1, 1, 0, 0, 0))
             info.create_system = 3
-            mode = entries[path][0] if path in entries else "100644"
+            mode = entries[path][0]
             info.external_attr = int(mode, 8) << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             handle.writestr(info, data, compresslevel=9)
@@ -205,7 +212,7 @@ def package(repo, base, target, tag, body, repository_url, output):
     hashes = {name: "sha256:" + hashlib.sha256((output / name).read_bytes()).hexdigest()
               for name in (manifest_name, archive_name)}
     metadata = {
-        "schema": 2, "base": base, "target": target, "assets": hashes,
+        "schema": 3, "base": base, "target": target, "assets": hashes,
         "notes_sha256": hashlib.sha256(manual_notes(body).encode("utf-8")).hexdigest(),
     }
     retained_notes = manual_notes(body)
@@ -214,17 +221,19 @@ def package(repo, base, target, tag, body, repository_url, output):
         raise RuntimeError("Existing notes leave insufficient room for a release summary.")
     listing = "\n".join(selected[path] + "  " + json.dumps(path, ensure_ascii=False)
                         for path in sorted(selected))
-    # The on-page diff covers the entire change range; the manifest identifies
-    # excluded automation/build metadata and any required DLL/PDB companions.
-    stat = git(repo, "diff", "--stat", "--find-renames", base, target, "--").decode("utf-8", errors="replace")
+    # Scope both displayed diffs to the delivery selection, including removals.
+    # Literal paths prevent brackets or other glob characters changing the scope.
+    diff_paths = [":(literal)" + path for path in sorted(selected)]
+    stat = git(repo, "diff", "--stat", "--find-renames", base, target,
+               "--", *diff_paths).decode("utf-8", errors="replace")
     patch = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--find-renames",
-                base, target, "--").decode("utf-8", errors="replace")
+                base, target, "--", *diff_paths).decode("utf-8", errors="replace")
     allowance = (budget - 3000) // 4
     summary = "\n".join([
         SUMMARY_START, "### Changed Files & Diff Summary", "",
         "Download **" + archive_name + "** and **CHANGED_FILES.txt**.",
         "Repository paths are preserved. Removed paths are listed for review, not copied.",
-        "", "[Full comparison](" + compare + ")", "", "**Changed files:**", "",
+        "", "[Repository comparison (all files)](" + compare + ")", "", "**Changed files:**", "",
         fenced(capped(listing, allowance, 200), "text"), "", "**Diff stat:**", "",
         fenced(capped(stat, allowance, 100), "text"), "", "**Line-level diff (capped):**", "",
         fenced(capped(patch, allowance * 2, 250), "diff"), "",
@@ -256,7 +265,7 @@ def package_metadata(body):
     if not matches:
         return None
     value = json.loads(matches[0])
-    if value.get("schema") not in (1, 2) or not all(
+    if value.get("schema") not in (1, 2, 3) or not all(
         re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value.get(key, ""))
         for key in ("base", "target")
     ):
@@ -266,12 +275,14 @@ def package_metadata(body):
         len(names) == 2 and "CHANGED_FILES.txt" in names
         and any(re.fullmatch(r"[A-Za-z0-9._-]+-changed-files\.zip", name) for name in names)
     )
+    if value["schema"] == 3:
+        valid = names == {"CHANGED_FILES.txt", "dist.zip"}
     if not valid:
         raise RuntimeError("Incomplete release package metadata.")
     return value
 
 
-def choose_base(repo, release, releases, target, explicit):
+def choose_base(repo, release, releases, target, explicit, require_explicit=False):
     body = release.get("body") or ""
     markers = re.findall(BASE_PATTERN, body)
     if len(markers) > 1:
@@ -286,6 +297,10 @@ def choose_base(repo, release, releases, target, explicit):
         return previous_run["base"]
     if requested:
         return resolve(repo, requested)
+    if require_explicit:
+        raise RuntimeError(
+            "Select the last confirmed live baseline using base_ref or a "
+            "release-base marker before packaging this release.")
     cutoff = release.get("published_at") or release["created_at"]
     candidates = []
     for candidate in releases:
@@ -381,6 +396,8 @@ class GitHub:
 def check_release(api, release, metadata):
     release_id = str(release["id"])
     fresh = api.request("/releases/" + release_id)
+    if fresh.get("tag_name") != release.get("tag_name"):
+        raise RuntimeError("Release tag changed during packaging; review the draft before retrying.")
     if hashlib.sha256(manual_notes(fresh.get("body") or "").encode("utf-8")).hexdigest() != metadata["notes_sha256"]:
         raise RuntimeError("Deployment notes changed during packaging; rerun for review.")
     assets = {item["name"]: item
@@ -424,12 +441,17 @@ def attach(api, release, output, metadata, summary):
         if uploaded.get("digest") != digest or uploaded.get("state") != "uploaded":
             raise RuntimeError("Uploaded asset verification failed: " + name)
     fresh = api.request("/releases/" + release_id)
+    if fresh.get("tag_name") != release.get("tag_name"):
+        raise RuntimeError("Release tag changed during upload; review the draft before retrying.")
     notes = manual_notes(fresh.get("body") or "")
     if hashlib.sha256(notes.encode("utf-8")).hexdigest() != metadata["notes_sha256"]:
         raise RuntimeError("Deployment notes changed during upload; review existing assets.")
     body = release_body(fresh.get("body") or "", summary)
     if body != (fresh.get("body") or ""):
-        api.request("/releases/" + release_id, method="PATCH", data={"body": body})
+        updated = api.request("/releases/" + release_id, method="PATCH",
+                              data={"tag_name": fresh["tag_name"], "body": body})
+        if updated.get("tag_name") != fresh["tag_name"]:
+            raise RuntimeError("Release tag changed after notes update; review the draft before retrying.")
 
 
 def main():
@@ -445,7 +467,15 @@ def main():
     dry_run = os.environ.get("DRY_RUN", "true").lower() == "true"
     branch = os.environ.get("RELEASE_BRANCH") or "main"
     api = GitHub(repository, token)
-    release = api.request("/releases/tags/" + urllib.parse.quote(tag, safe=""))
+    # The by-tag endpoint only returns published releases. List releases so
+    # manual previews and uploads can also resolve a saved draft by exact tag.
+    releases = api.pages("/releases")
+    matches = [item for item in releases if item.get("tag_name") == tag]
+    if not matches:
+        raise RuntimeError("No visible release matches this tag; save a draft first and check token access.")
+    if len(matches) != 1:
+        raise RuntimeError("Multiple releases match this tag; select a unique release before packaging.")
+    release = matches[0]
     if args.verify_output:
         output = Path(args.verify_output)
         metadata = json.loads((output / "package-metadata.json").read_text(encoding="utf-8"))
@@ -453,7 +483,7 @@ def main():
         for name, digest in metadata["assets"].items():
             if name not in assets or assets[name].get("digest") != digest:
                 raise RuntimeError("Release asset verification failed: " + name)
-        expected = (output / "release-body.md").read_text(encoding="utf-8")
+        expected = (output / "release-body.md").read_bytes().decode("utf-8")
         if (fresh.get("body") or "") != expected:
             raise RuntimeError("Release body verification failed; review the notes.")
         print("Release assets and notes verified.")
@@ -464,7 +494,9 @@ def main():
                     "refs/remotes/origin/" + branch + "^{commit}").decode().strip()
     if head != target or not ancestor(args.repo, target, main_head):
         raise RuntimeError("Release tag must match checkout and belong to the release branch.")
-    base = choose_base(args.repo, release, api.pages("/releases"), target, base_input)
+    require_baseline = os.environ.get("REQUIRE_LIVE_BASELINE", "false").lower() == "true"
+    base = choose_base(args.repo, release, releases, target, base_input,
+                       require_explicit=require_baseline)
     if base == target or not ancestor(args.repo, base, target):
         raise RuntimeError("Baseline must be an earlier ancestor of the release commit.")
     output = Path(tempfile.mkdtemp(prefix="release-delivery-",
@@ -480,7 +512,7 @@ def main():
     if args.prepare_only and not dry_run:
         fresh, _ = check_release(api, release, metadata)
     body_path = output / "release-body.md"
-    body_path.write_text(release_body(fresh.get("body") or "", summary), encoding="utf-8")
+    body_path.write_text(release_body(fresh.get("body") or "", summary), encoding="utf-8", newline="")
     (output / "package-metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
@@ -508,3 +540,4 @@ if __name__ == "__main__":
     except (RuntimeError, ValueError, KeyError, OSError) as error:
         print("ERROR: " + str(error), file=sys.stderr)
         sys.exit(1)
+
