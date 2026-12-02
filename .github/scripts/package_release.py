@@ -1,4 +1,4 @@
-"""Package changed files and release diffs; never build, commit, tag, or publish."""
+"""Package changed CSI delivery files and diffs; never build, commit, tag, or publish."""
 
 import argparse
 import hashlib
@@ -63,7 +63,16 @@ def safe_path(path):
 def delivery_path(path):
     parts = safe_path(path)
     lower = [part.lower() for part in parts]
-    if any(part in (".git", ".github", ".idea", "obj") for part in lower):
+    if lower[0] not in ("deploy", "extensionclasssource"):
+        return False
+    excluded = {".git", ".github", ".codex", ".agents", ".idea", ".vs",
+                "obj", "packages", "__pycache__", "documents", "documentation",
+                "reference", "formhistory", "copy", "copies", "backup", "backups",
+                "orig", "original", "originals", "temp", "tmp"}
+    if any(part in excluded or part.startswith(".") for part in lower):
+        return False
+    if PurePosixPath(path).suffix.lower() in (
+            ".md", ".txt", ".pdf", ".log", ".user", ".suo", ".cache"):
         return False
     if any(lower[index:index + 2] == ["bin", "release"]
            for index in range(len(lower) - 1)):
@@ -124,8 +133,8 @@ def package(repo, base, target, tag, body, repository_url, output):
                 if delivery_path(path)}
     if not selected:
         raise RuntimeError(
-            "No changed package files after excluding repository automation, "
-            "IDE metadata, intermediate output, and bin/Release."
+            "No changed CSI delivery files under Deploy or ExtensionClassSource "
+            "after excluding documentation, references, backups, and build metadata."
         )
     entries = tree(repo, target)
     for path, status in list(selected.items()):
@@ -186,17 +195,15 @@ def package(repo, base, target, tag, body, repository_url, output):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     manifest_name = "CHANGED_FILES.txt"
-    repo_name = repository_url.rstrip("/").rsplit("/", 1)[-1]
-    safe_tag = re.sub(r"[^A-Za-z0-9._-]", "_", tag)
-    archive_name = repo_name + "-" + safe_tag + "-changed-files.zip"
+    archive_name = "dist.zip"
     with (output / manifest_name).open("xb") as handle:
         handle.write(manifest)
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as handle:
-        for path, data in sorted({manifest_name: manifest, **content}.items()):
+        for path, data in sorted(content.items()):
             info = zipfile.ZipInfo(path, date_time=(1980, 1, 1, 0, 0, 0))
             info.create_system = 3
-            mode = entries[path][0] if path in entries else "100644"
+            mode = entries[path][0]
             info.external_attr = int(mode, 8) << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             handle.writestr(info, data, compresslevel=9)
@@ -205,7 +212,7 @@ def package(repo, base, target, tag, body, repository_url, output):
     hashes = {name: "sha256:" + hashlib.sha256((output / name).read_bytes()).hexdigest()
               for name in (manifest_name, archive_name)}
     metadata = {
-        "schema": 2, "base": base, "target": target, "assets": hashes,
+        "schema": 3, "base": base, "target": target, "assets": hashes,
         "notes_sha256": hashlib.sha256(manual_notes(body).encode("utf-8")).hexdigest(),
     }
     retained_notes = manual_notes(body)
@@ -256,7 +263,7 @@ def package_metadata(body):
     if not matches:
         return None
     value = json.loads(matches[0])
-    if value.get("schema") not in (1, 2) or not all(
+    if value.get("schema") not in (1, 2, 3) or not all(
         re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value.get(key, ""))
         for key in ("base", "target")
     ):
@@ -266,12 +273,14 @@ def package_metadata(body):
         len(names) == 2 and "CHANGED_FILES.txt" in names
         and any(re.fullmatch(r"[A-Za-z0-9._-]+-changed-files\.zip", name) for name in names)
     )
+    if value["schema"] == 3:
+        valid = names == {"CHANGED_FILES.txt", "dist.zip"}
     if not valid:
         raise RuntimeError("Incomplete release package metadata.")
     return value
 
 
-def choose_base(repo, release, releases, target, explicit):
+def choose_base(repo, release, releases, target, explicit, require_explicit=False):
     body = release.get("body") or ""
     markers = re.findall(BASE_PATTERN, body)
     if len(markers) > 1:
@@ -286,6 +295,10 @@ def choose_base(repo, release, releases, target, explicit):
         return previous_run["base"]
     if requested:
         return resolve(repo, requested)
+    if require_explicit:
+        raise RuntimeError(
+            "Select the last confirmed live baseline using base_ref or a "
+            "release-base marker before packaging this release.")
     cutoff = release.get("published_at") or release["created_at"]
     candidates = []
     for candidate in releases:
@@ -464,7 +477,9 @@ def main():
                     "refs/remotes/origin/" + branch + "^{commit}").decode().strip()
     if head != target or not ancestor(args.repo, target, main_head):
         raise RuntimeError("Release tag must match checkout and belong to the release branch.")
-    base = choose_base(args.repo, release, api.pages("/releases"), target, base_input)
+    require_baseline = os.environ.get("REQUIRE_LIVE_BASELINE", "false").lower() == "true"
+    base = choose_base(args.repo, release, api.pages("/releases"), target, base_input,
+                       require_explicit=require_baseline)
     if base == target or not ancestor(args.repo, base, target):
         raise RuntimeError("Baseline must be an earlier ancestor of the release commit.")
     output = Path(tempfile.mkdtemp(prefix="release-delivery-",
