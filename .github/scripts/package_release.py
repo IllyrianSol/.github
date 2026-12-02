@@ -221,17 +221,19 @@ def package(repo, base, target, tag, body, repository_url, output):
         raise RuntimeError("Existing notes leave insufficient room for a release summary.")
     listing = "\n".join(selected[path] + "  " + json.dumps(path, ensure_ascii=False)
                         for path in sorted(selected))
-    # The on-page diff covers the entire change range; the manifest identifies
-    # excluded automation/build metadata and any required DLL/PDB companions.
-    stat = git(repo, "diff", "--stat", "--find-renames", base, target, "--").decode("utf-8", errors="replace")
+    # Scope both displayed diffs to the delivery selection, including removals.
+    # Literal paths prevent brackets or other glob characters changing the scope.
+    diff_paths = [":(literal)" + path for path in sorted(selected)]
+    stat = git(repo, "diff", "--stat", "--find-renames", base, target,
+               "--", *diff_paths).decode("utf-8", errors="replace")
     patch = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--find-renames",
-                base, target, "--").decode("utf-8", errors="replace")
+                base, target, "--", *diff_paths).decode("utf-8", errors="replace")
     allowance = (budget - 3000) // 4
     summary = "\n".join([
         SUMMARY_START, "### Changed Files & Diff Summary", "",
         "Download **" + archive_name + "** and **CHANGED_FILES.txt**.",
         "Repository paths are preserved. Removed paths are listed for review, not copied.",
-        "", "[Full comparison](" + compare + ")", "", "**Changed files:**", "",
+        "", "[Repository comparison (all files)](" + compare + ")", "", "**Changed files:**", "",
         fenced(capped(listing, allowance, 200), "text"), "", "**Diff stat:**", "",
         fenced(capped(stat, allowance, 100), "text"), "", "**Line-level diff (capped):**", "",
         fenced(capped(patch, allowance * 2, 250), "diff"), "",

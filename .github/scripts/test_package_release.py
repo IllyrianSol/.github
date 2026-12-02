@@ -655,6 +655,7 @@ class RealGitTests(unittest.TestCase):
         self.run_git("tag", "live-v1")
         self.write(path, current)
         self.write("Documentation/notes.md", b"internal reference")
+        self.write(".github/workflows/release.yml", b"workflow setup change")
         target = self.commit("current modification")
         self.run_git("tag", "delivery-v2")
         self.write(path, b"uncommitted later work")
@@ -667,8 +668,42 @@ class RealGitTests(unittest.TestCase):
         self.assertIn("+// current modification", summary)
         self.assertNotIn("+// existing live modification", summary)
         self.assertNotIn("-// existing live modification", summary)
+        self.assertNotIn("Documentation/notes.md", summary)
+        self.assertNotIn(".github/workflows/release.yml", summary)
+        self.assertIn("1 file changed", summary)
         self.assertEqual(meta["base"], base)
         self.assertEqual(meta["target"], target)
+
+    def test_delivery_diff_uses_literal_file_names(self):
+        path = "ExtensionClassSource/File[1].cs"
+        self.write(path, b"before\n")
+        self.write("ExtensionClassSource/File1.cs", b"unchanged\n")
+        base = self.commit("baseline")
+        self.write(path, b"after\n")
+        target = self.commit("change bracketed file")
+        _, summary = delivery.package(self.repo, base, target, "v2", "Notes.",
+                                       "https://github.com/example/project", self.root / "delivery")
+        self.assertIn("+after", summary)
+        self.assertIn("-before", summary)
+        self.assertNotIn("unchanged", summary)
+
+    def test_delivery_diff_filters_both_sides_of_renames(self):
+        self.write("Deploy/Form.xml", b"<Removed/>\n")
+        self.write("Deploy/Reference/New.xml", b"<Added/>\n")
+        base = self.commit("baseline")
+        (self.repo / "Documentation").mkdir()
+        (self.repo / "Deploy/Forms").mkdir()
+        self.run_git("mv", "Deploy/Form.xml", "Documentation/Form.xml")
+        self.run_git("mv", "Deploy/Reference/New.xml", "Deploy/Forms/New.xml")
+        target = self.commit("move files across delivery boundary")
+        _, summary = delivery.package(self.repo, base, target, "v2", "Notes.",
+                                       "https://github.com/example/project", self.root / "delivery")
+        self.assertIn("-<Removed/>", summary)
+        self.assertIn("+<Added/>", summary)
+        self.assertNotIn("Documentation/Form.xml", summary)
+        self.assertNotIn("Deploy/Reference/New.xml", summary)
+        with zipfile.ZipFile(self.root / "delivery/dist.zip") as archive:
+            self.assertEqual(archive.namelist(), ["Deploy/Forms/New.xml"])
 
     def test_schema_two_release_metadata_remains_readable(self):
         old = {"schema": 2, "base": BASE, "target": TARGET,
