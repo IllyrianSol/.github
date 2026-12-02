@@ -274,18 +274,22 @@ class BaselineTests(unittest.TestCase):
 
 class FakeAPI:
     def __init__(self, body, assets=None, immutable=False):
-        self.release = {"id": 9, "body": body, "immutable": immutable,
+        self.release = {"id": 9, "tag_name": "v1", "draft": False,
+                        "prerelease": False, "body": body, "immutable": immutable,
                         "upload_url": "https://uploads.github.com/repos/example/project/releases/9/assets{?name,label}"}
+        self.releases = [self.release]
         self.assets = assets or []
         self.writes = []
 
     def pages(self, path):
         if path == "/releases":
-            return []
+            return self.releases
         return self.assets
 
     def request(self, path, method="GET", data=None, content_type=None):
         if method == "GET":
+            if path.startswith("/releases/tags/") and self.release["draft"]:
+                raise RuntimeError("GitHub request failed: HTTP 404")
             return dict(self.release)
         self.writes.append((method, path, data))
         if method == "POST":
@@ -361,9 +365,12 @@ class AssetTests(unittest.TestCase):
 
 
 class EntryPointTests(unittest.TestCase):
-    def run_main(self, root, dry_run, prepare_only=False):
-        api = FakeAPI("Import form.\n\n<!-- release-base: " + BASE + " -->")
-        api.release["published_at"] = "2026-01-01T00:00:00Z"
+    def run_main(self, root, dry_run, prepare_only=False, draft=False, api=None):
+        if api is None:
+            api = FakeAPI("Import form.\n\n<!-- release-base: " + BASE + " -->")
+        api.release["draft"] = draft
+        api.release["prerelease"] = draft
+        api.release["published_at"] = None if draft else "2026-01-01T00:00:00Z"
         read_files = fake_git({"Deploy/Form.xml": "M"}, {"Deploy/Form.xml": b"form"})
 
         def git(repo, *args):
@@ -389,6 +396,57 @@ class EntryPointTests(unittest.TestCase):
                 redirect_stdout(io.StringIO()):
             delivery.main()
         return api
+
+    def test_draft_preview_finds_saved_release_without_publishing(self):
+        with tempfile.TemporaryDirectory() as root:
+            api = self.run_main(root, True, True, draft=True)
+            values = dict(line.split("=", 1) for line in
+                          (Path(root) / "outputs.txt").read_text().splitlines())
+            self.assertEqual(values["draft"], "true")
+            self.assertEqual(values["prerelease"], "true")
+            self.assertTrue(Path(values["zip_path"]).is_file())
+            self.assertEqual(api.writes, [])
+            self.assertTrue(api.release["draft"])
+
+    def test_draft_prepare_and_verify_use_same_saved_release(self):
+        with tempfile.TemporaryDirectory() as root:
+            api = self.run_main(root, False, True, draft=True)
+            values = dict(line.split("=", 1) for line in
+                          (Path(root) / "outputs.txt").read_text().splitlines())
+            self.assertEqual(values["draft"], "true")
+            api.release["body"] = Path(values["body_path"]).read_text()
+            meta = json.loads((Path(values["output_directory"]) / "package-metadata.json").read_text())
+            api.assets = [{"name": name, "digest": digest, "state": "uploaded"}
+                          for name, digest in meta["assets"].items()]
+            environment = {"GITHUB_REPOSITORY": "example/project", "GH_TOKEN": "",
+                           "RELEASE_TAG": "v1"}
+            with patch.dict(os.environ, environment, clear=True), \
+                    patch.object(sys, "argv", ["package_release.py", "--repo", ".",
+                                               "--verify-output", values["output_directory"]]), \
+                    patch.object(delivery, "GitHub", return_value=api), redirect_stdout(io.StringIO()):
+                delivery.main()
+            self.assertEqual(api.writes, [])
+            self.assertTrue(api.release["draft"])
+
+    def test_missing_release_stops_before_packaging_or_writes(self):
+        api = FakeAPI("Keep notes.")
+        api.release["tag_name"] = "v10"
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(delivery, "package") as package, \
+                self.assertRaisesRegex(RuntimeError, "No visible release matches"):
+            self.run_main(root, True, True, api=api)
+        package.assert_not_called()
+        self.assertEqual(api.writes, [])
+
+    def test_duplicate_release_tag_stops_before_packaging_or_writes(self):
+        api = FakeAPI("Keep notes.")
+        api.releases.append(dict(api.release, id=10, draft=True))
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(delivery, "package") as package, \
+                self.assertRaisesRegex(RuntimeError, "Multiple releases match"):
+            self.run_main(root, True, True, api=api)
+        package.assert_not_called()
+        self.assertEqual(api.writes, [])
 
     def test_manual_preview_creates_downloadable_output_without_release_writes(self):
         with tempfile.TemporaryDirectory() as root:
@@ -573,3 +631,4 @@ class RealGitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

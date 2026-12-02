@@ -458,7 +458,15 @@ def main():
     dry_run = os.environ.get("DRY_RUN", "true").lower() == "true"
     branch = os.environ.get("RELEASE_BRANCH") or "main"
     api = GitHub(repository, token)
-    release = api.request("/releases/tags/" + urllib.parse.quote(tag, safe=""))
+    # The by-tag endpoint only returns published releases. List releases so
+    # manual previews and uploads can also resolve a saved draft by exact tag.
+    releases = api.pages("/releases")
+    matches = [item for item in releases if item.get("tag_name") == tag]
+    if not matches:
+        raise RuntimeError("No visible release matches this tag; save a draft first and check token access.")
+    if len(matches) != 1:
+        raise RuntimeError("Multiple releases match this tag; select a unique release before packaging.")
+    release = matches[0]
     if args.verify_output:
         output = Path(args.verify_output)
         metadata = json.loads((output / "package-metadata.json").read_text(encoding="utf-8"))
@@ -478,7 +486,7 @@ def main():
     if head != target or not ancestor(args.repo, target, main_head):
         raise RuntimeError("Release tag must match checkout and belong to the release branch.")
     require_baseline = os.environ.get("REQUIRE_LIVE_BASELINE", "false").lower() == "true"
-    base = choose_base(args.repo, release, api.pages("/releases"), target, base_input,
+    base = choose_base(args.repo, release, releases, target, base_input,
                        require_explicit=require_baseline)
     if base == target or not ancestor(args.repo, base, target):
         raise RuntimeError("Baseline must be an earlier ancestor of the release commit.")
@@ -523,3 +531,4 @@ if __name__ == "__main__":
     except (RuntimeError, ValueError, KeyError, OSError) as error:
         print("ERROR: " + str(error), file=sys.stderr)
         sys.exit(1)
+
